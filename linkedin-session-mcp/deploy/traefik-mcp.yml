@@ -1,0 +1,73 @@
+# Traefik v3 dynamic config (file provider) for the LinkedIn Session MCP.
+#
+# This is the LinkedIn sibling of the chrome-session-mcp routing. Everything is
+# routed through Traefik (the host's :80/:443 entrypoints); all MCPs share the
+# one subdomain (mcp.cloudstars.club) and are separated by path. To add this MCP
+# you MERGE the routers/middlewares/services below into the LIVE Traefik dynamic
+# config at /etc/traefik/mcp.yml (which already contains the mcp-* and chrome-*
+# entries) — do not replace that file, add these keys to it.
+#
+# Public result:
+#   https://mcp.cloudstars.club/linkedin/mcp       -> 172.17.0.1:8770/mcp
+#   https://mcp.cloudstars.club/linkedin-view/...   -> 172.17.0.1:6082 (noVNC, basic auth)
+#
+#   - PathPrefix(`/linkedin`) + priority 100 so it wins over the catch-all mcp router
+#   - stripPrefix removes /linkedin so the container receives /mcp (and /health)
+#   - upstream 172.17.0.1:8770 = docker bridge gateway; the container publishes
+#     its port there (bind 172.17.0.1), reachable by Traefik but not public.
+
+http:
+  routers:
+    # --- LinkedIn Session MCP (path-based) ---
+    linkedin-http:
+      rule: "Host(`mcp.cloudstars.club`) && PathPrefix(`/linkedin`)"
+      entrypoints: [web]
+      service: linkedin-svc
+      middlewares: [linkedin-stripprefix]
+      priority: 100
+    linkedin:
+      rule: "Host(`mcp.cloudstars.club`) && PathPrefix(`/linkedin`)"
+      entrypoints: [websecure]
+      service: linkedin-svc
+      middlewares: [linkedin-stripprefix]
+      tls: {}
+      priority: 100
+
+    # --- Live interactive view (noVNC) — watch + control the browser by hand ---
+    # Protected by HTTP Basic Auth (full control of your logged-in browser!).
+    linkedin-view-http:
+      rule: "Host(`mcp.cloudstars.club`) && PathPrefix(`/linkedin-view`)"
+      entrypoints: [web]
+      service: linkedin-view-svc
+      middlewares: [linkedin-view-strip, linkedin-view-auth]
+      priority: 110
+    linkedin-view:
+      rule: "Host(`mcp.cloudstars.club`) && PathPrefix(`/linkedin-view`)"
+      entrypoints: [websecure]
+      service: linkedin-view-svc
+      middlewares: [linkedin-view-strip, linkedin-view-auth]
+      tls: {}
+      priority: 110
+
+  middlewares:
+    linkedin-stripprefix:
+      stripPrefix:
+        prefixes: ["/linkedin"]
+    linkedin-view-strip:
+      stripPrefix:
+        prefixes: ["/linkedin-view"]
+    linkedin-view-auth:
+      basicAuth:
+        # htpasswd (apr1) — replace with your own: openssl passwd -apr1 <password>
+        users:
+          - "admin:$apr1$REPLACE$REPLACEME"
+
+  services:
+    linkedin-svc:
+      loadBalancer:
+        servers:
+          - url: "http://172.17.0.1:8770"
+    linkedin-view-svc:
+      loadBalancer:
+        servers:
+          - url: "http://172.17.0.1:6082"
