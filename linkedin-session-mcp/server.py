@@ -71,7 +71,12 @@ LIVE_PROFILE = os.environ.get("LIVE_PROFILE", "/profile")
 CHROME_CHANNEL = os.environ.get("CHROME_CHANNEL", "chrome")
 MCP_PORT = int(os.environ.get("MCP_PORT", "8770"))
 MCP_TOKEN = os.environ.get("MCP_TOKEN", "")
-SOFT_SYNC_INTERVAL = int(os.environ.get("SOFT_SYNC_INTERVAL", "300"))
+# Background re-sync of host cookies. DEFAULT OFF (0): once you've logged in /
+# passed a checkpoint by hand in the live view, the live profile is the source of
+# truth; periodically re-injecting the (possibly logged-out / checkpointed) host
+# cookies would silently knock you back to a verification. Turn on only if you
+# keep the DESKTOP Chrome authoritative and want it auto-propagated.
+SOFT_SYNC_INTERVAL = int(os.environ.get("SOFT_SYNC_INTERVAL", "0"))
 DEFAULT_NAV_TIMEOUT = int(os.environ.get("NAV_TIMEOUT_MS", "45000"))
 HEADLESS = os.environ.get("HEADLESS", "0") == "1"
 # Close the browser after this many seconds of no tool activity (0 disables).
@@ -255,6 +260,7 @@ class BrowserManager:
         self.last_soft_sync = 0.0
         self.last_hard_sync = 0.0
         self._last_activity = 0.0
+        self._hold_until = 0.0  # while now < this, the idle watchdog won't close Chrome
 
     def _launch_args(self) -> list[str]:
         return [
@@ -303,9 +309,16 @@ class BrowserManager:
         async with self._lock:
             first_boot = self._ctx is None
             if first_boot:
-                await self._hard_copy_profile()
+                # Seed the live profile from the host desktop profile ONLY the very
+                # first time (when the live profile doesn't exist yet). After that the
+                # live profile — including a login/checkpoint you cleared by hand in
+                # the live view — is authoritative and survives container restarts.
+                fresh = not (Path(LIVE_PROFILE) / "Default").exists()
+                if fresh:
+                    await self._hard_copy_profile()
                 await self._start_context()
-                await self._inject_cookies()
+                if fresh:
+                    await self._inject_cookies()
                 self.last_hard_sync = time.time()
                 if not self._bg_started:
                     self._bg_started = True
@@ -314,9 +327,17 @@ class BrowserManager:
                     if IDLE_SHUTDOWN_S > 0:
                         asyncio.create_task(self._idle_loop())
             elif self._closed:
+                # Relaunch from the persistent live profile and KEEP its login — do
+                # NOT re-inject host cookies here (that is exactly what would undo a
+                # verification you just passed by hand).
                 await self._start_context()
-                await self._inject_cookies()
             return self._ctx
+
+    def hold(self, seconds: float) -> None:
+        """Keep Chrome alive (block the idle watchdog) for `seconds` — used while
+        you work in the live view by hand, so it isn't torn down under you."""
+        self._hold_until = time.time() + max(0.0, seconds)
+        self._last_activity = time.time()
 
     async def page(self) -> Page:
         ctx = await self.ensure()
@@ -401,6 +422,8 @@ class BrowserManager:
             await asyncio.sleep(min(60, max(15, IDLE_SHUTDOWN_S // 4)))
             if self._ctx is None or self._closed:
                 continue
+            if self._hold_until and time.time() < self._hold_until:
+                continue  # a manual/live-view hold is active — don't tear Chrome down
             if self._last_activity and (time.time() - self._last_activity) > IDLE_SHUTDOWN_S:
                 await self.close()
 
@@ -420,9 +443,11 @@ mcp = FastMCP(
         "awaiting a reply, linkedin_get_conversation to read a thread, "
         "linkedin_get_profile_url + linkedin_get_profile to inspect a person. "
         "Sending is guarded: linkedin_send_message does nothing unless confirm=True. "
-        "If anything returns not_logged_in, call live_view_url and log in by hand, "
-        "then sync_session(mode='hard'). Be gentle with request volume — LinkedIn "
-        "logs sessions out when hammered."
+        "If anything returns not_logged_in, call live_view_url, open that URL and log "
+        "in / clear the checkpoint BY HAND in the live view, then simply resume calling "
+        "the tools — the login persists. Do NOT call sync_session afterwards; that pulls "
+        "the desktop profile back over your fresh login and can re-trigger the checkpoint. "
+        "Be gentle with request volume — LinkedIn logs sessions out when hammered."
     ),
 )
 
@@ -681,8 +706,8 @@ def _row_from_conversation(e: dict, me_urn: str) -> dict:
 @mcp.tool
 async def linkedin_whoami() -> str:
     """Check the mirrored LinkedIn login. Returns whether we're logged in, and the
-    account name/profile urn. If not logged in, use live_view_url to log in by
-    hand then sync_session(mode='hard')."""
+    account name/profile urn. If not logged in, call live_view_url and log in by
+    hand in the live view, then just retry (do NOT sync_session afterwards)."""
     page = await BM.page()
     me = await _get_me(page, force=True)
     return json.dumps(me, ensure_ascii=False)
@@ -705,7 +730,7 @@ async def linkedin_list_unreplied(limit: int = 20, only_unread: bool = False,
     me = await _get_me(page)
     if not me.get("logged_in"):
         return json.dumps({"error": "not_logged_in",
-                           "hint": "call live_view_url, log in by hand, then sync_session(mode='hard')"})
+                           "hint": "call live_view_url, log in by hand in the live view, then just retry (do NOT sync_session)"})
     elements = await _fetch_conversations(page, me["profile_urn"])
     rows = [_row_from_conversation(e, me["profile_urn"]) for e in elements]
     rows.sort(key=lambda r: r.get("last_activity_at") or 0, reverse=True)
@@ -832,7 +857,7 @@ async def linkedin_get_profile(profile_url: str) -> str:
             pass
     if "/uas/login" in page.url or "/authwall" in page.url or "/checkpoint/" in page.url:
         return json.dumps({"error": "not_logged_in_or_authwall", "url": page.url,
-                           "hint": "call live_view_url, log in / pass the checkpoint, then retry"})
+                           "hint": "call live_view_url, log in / pass the checkpoint in the live view, then retry (do NOT sync_session)"})
     raw = await page.evaluate(r"""
     () => {
       const t = el => el ? el.innerText.replace(/[ \t]+\n/g,'\n').replace(/\n{3,}/g,'\n\n').trim() : null;
@@ -933,15 +958,35 @@ async def linkedin_send_message(thread: str, text: str, confirm: bool = False) -
 # --------------------------------------------------------------------------- #
 @mcp.tool
 async def sync_session(mode: str = "soft") -> str:
-    """Refresh LinkedIn login state from the host (desktop) Chrome profile.
-    mode='soft' -> inject latest cookies (fast, no disruption).
-    mode='hard' -> full profile refresh + browser relaunch (use when logged out)."""
+    """Pull LinkedIn login state FROM the host (desktop) Chrome profile.
+
+    IMPORTANT: if you logged in / passed a checkpoint by hand in the LIVE VIEW,
+    do NOT call this — the live browser is already logged in, and syncing would
+    overwrite it with the (older, possibly logged-out) desktop profile and can
+    bounce you back to a verification. Only use this to (re)seed FROM the desktop
+    Chrome when that is the one that's properly logged in.
+      mode='soft' -> inject the desktop profile's cookies into the live browser.
+      mode='hard' -> wipe+recopy the whole desktop profile and relaunch.
+    """
     ME_CACHE.clear()
     if mode == "hard":
         await BM.hard_sync()
-        return "Hard sync complete: full profile refreshed and browser relaunched."
+        return ("Hard sync complete: relaunched from the DESKTOP profile. "
+                "(If you had logged in via the live view, that has now been replaced.)")
     n = await BM.soft_sync()
-    return f"Soft sync complete: injected {n} cookies from the host profile."
+    return f"Soft sync complete: injected {n} cookies from the desktop profile."
+
+
+@mcp.tool
+async def keep_session_alive(minutes: int = 30) -> str:
+    """Keep Chrome running (pause the idle auto-close) for the given minutes, and
+    make sure it's up now. Call this before you go pass a checkpoint / log in by
+    hand in the live view so the browser isn't torn down while you work."""
+    await BM.page()
+    BM.hold(max(1, minutes) * 60)
+    return json.dumps({"held_minutes": max(1, minutes),
+                       "note": "Chrome will stay up for this long regardless of idle."},
+                      ensure_ascii=False)
 
 
 @mcp.tool
@@ -974,13 +1019,24 @@ async def refresh_query_ids() -> str:
 
 
 @mcp.tool
-async def live_view_url() -> str:
+async def live_view_url(hold_minutes: int = 30) -> str:
     """Return the live interactive noVNC URL to watch AND control this browser by
-    hand — for logging into LinkedIn or solving a checkpoint/CAPTCHA. A login done
-    here persists for the agent's next calls."""
+    hand — for logging into LinkedIn or solving a checkpoint/CAPTCHA.
+
+    This also launches Chrome now and pins it up for `hold_minutes` so the idle
+    watchdog can't tear it down while you work. A login/checkpoint you clear here
+    is saved in the live profile and PERSISTS — afterwards just keep using the
+    tools; do NOT call sync_session (that would overwrite your login)."""
+    await BM.page()                       # make sure Chrome is up to view/control
+    BM.hold(max(1, hold_minutes) * 60)    # don't idle-close while you work by hand
     if LIVE_VIEW_URL:
-        return json.dumps({"live_view": LIVE_VIEW_URL,
-                           "note": "open in a browser; log into LinkedIn here, then call sync_session(mode='hard')"})
+        return json.dumps({
+            "live_view": LIVE_VIEW_URL,
+            "held_minutes": max(1, hold_minutes),
+            "note": ("open in a browser; log into LinkedIn / pass the checkpoint here. "
+                     "It persists automatically — then just use the tools again. "
+                     "Do NOT call sync_session afterwards."),
+        }, ensure_ascii=False)
     return json.dumps({"error": "LIVE_VIEW_URL not configured"})
 
 

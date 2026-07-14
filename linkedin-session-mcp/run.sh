@@ -29,7 +29,9 @@ BIND="${BIND:-${BRIDGE_GW:-127.0.0.1}}"
 VIEW_PORT="${VIEW_PORT:-6082}"
 HOST_PROFILE_DIR="${HOST_PROFILE_DIR:-/root/.config/google-chrome}"
 DATA_DIR="${DATA_DIR:-/opt/linkedin-mcp}"
-SOFT_SYNC_INTERVAL="${SOFT_SYNC_INTERVAL:-300}"
+# 0 = don't auto re-pull the desktop profile's cookies (which would overwrite a
+# login you cleared by hand in the live view). Seed once at first boot only.
+SOFT_SYNC_INTERVAL="${SOFT_SYNC_INTERVAL:-0}"
 # Close the browser after this many seconds with no tool activity (0 disables).
 # The container keeps running; only Chrome is torn down to free RAM.
 IDLE_SHUTDOWN_S="${IDLE_SHUTDOWN_S:-900}"
