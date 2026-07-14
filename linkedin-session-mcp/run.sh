@@ -34,6 +34,11 @@ SOFT_SYNC_INTERVAL="${SOFT_SYNC_INTERVAL:-300}"
 # The container keeps running; only Chrome is torn down to free RAM.
 IDLE_SHUTDOWN_S="${IDLE_SHUTDOWN_S:-900}"
 
+# Human-like behaviour (reduce LinkedIn "please verify" checks). See server.py.
+HUMANIZE="${HUMANIZE:-1}"
+MIN_ACTION_GAP_S="${MIN_ACTION_GAP_S:-2.5}"
+INBOX_CACHE_TTL_S="${INBOX_CACHE_TTL_S:-45}"
+
 # Public base URL (through the reverse proxy) used for screenshot links + live view.
 PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-https://mcp.cloudstars.club/linkedin}"
 LIVE_VIEW_URL="${LIVE_VIEW_URL:-https://mcp.cloudstars.club/linkedin-view/vnc.html?path=linkedin-view/websockify&autoconnect=1&resize=scale}"
@@ -91,6 +96,9 @@ docker run -d \
     -e "VIEW_PORT=6082" \
     -e "SOFT_SYNC_INTERVAL=${SOFT_SYNC_INTERVAL}" \
     -e "IDLE_SHUTDOWN_S=${IDLE_SHUTDOWN_S}" \
+    -e "HUMANIZE=${HUMANIZE}" \
+    -e "MIN_ACTION_GAP_S=${MIN_ACTION_GAP_S}" \
+    -e "INBOX_CACHE_TTL_S=${INBOX_CACHE_TTL_S}" \
     -e "PUBLIC_BASE_URL=${PUBLIC_BASE_URL}" \
     -e "LIVE_VIEW_URL=${LIVE_VIEW_URL}" \
     -e "TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}" \

@@ -37,6 +37,7 @@ import asyncio
 import base64
 import json
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -86,6 +87,17 @@ STEALTH = os.environ.get("STEALTH", "1") == "1"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "")
 PROXY_USERNAME = os.environ.get("PROXY_USERNAME", "")
 PROXY_PASSWORD = os.environ.get("PROXY_PASSWORD", "")
+
+# --- human-like behaviour knobs (reduce LinkedIn's "please verify" checks) --- #
+# LinkedIn flags automation mostly by RHYTHM + volume: fast back-to-back Voyager
+# calls, no reading pauses, instant typing, cold API hits with no browsing. These
+# knobs add human pacing/jitter. (The single biggest external factor is still the
+# datacenter IP — set PROXY_SERVER to a residential/mobile proxy for the real fix.)
+HUMANIZE = os.environ.get("HUMANIZE", "1") == "1"
+# Minimum seconds enforced between consecutive Voyager API "actions" (+ jitter).
+MIN_ACTION_GAP_S = float(os.environ.get("MIN_ACTION_GAP_S", "2.5"))
+# Serve the inbox list from a short cache so repeated list calls don't re-hit the API.
+INBOX_CACHE_TTL_S = int(os.environ.get("INBOX_CACHE_TTL_S", "45"))
 
 if not USER_AGENT:
     try:
@@ -427,19 +439,72 @@ def _enc(s: str) -> str:
     return quote(s, safe="")
 
 
+# --------------------------------------------------------------------------- #
+# Human-like pacing helpers
+# --------------------------------------------------------------------------- #
+_last_action_ts = 0.0
+
+
+async def _pace() -> None:
+    """Enforce a human-like minimum gap (with jitter) between Voyager actions so
+    we don't machine-gun the API — the pattern LinkedIn's anti-bot flags hardest."""
+    global _last_action_ts
+    if not HUMANIZE:
+        return
+    now = time.time()
+    gap = MIN_ACTION_GAP_S + random.uniform(0.0, 2.0)
+    wait = _last_action_ts + gap - now
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _last_action_ts = time.time()
+
+
+async def _dwell(lo: float = 0.8, hi: float = 2.5) -> None:
+    """A short randomized 'reading/thinking' pause."""
+    if HUMANIZE:
+        await asyncio.sleep(random.uniform(lo, hi))
+
+
+async def _human_scroll(page: Page, rounds: tuple[int, int] = (2, 4)) -> None:
+    """A few small, randomized scrolls, like a person skimming a page."""
+    if not HUMANIZE:
+        return
+    try:
+        for _ in range(random.randint(*rounds)):
+            await page.mouse.wheel(0, random.randint(200, 650))
+            await asyncio.sleep(random.uniform(0.3, 1.1))
+    except Exception:
+        pass
+
+
 async def _gql_get(page: Page, url: str) -> dict:
     """Fetch a Voyager JSON endpoint from inside the logged-in page and parse it.
+    Sends the same tracking headers (x-li-track / x-li-page-instance) the real
+    LinkedIn web client sends, and is rate-paced so calls look human.
     Returns {"_status": int, ...json} or {"_status":.., "_error":..}."""
+    await _pace()
     js = r"""
     async (url) => {
       const csrf = (document.cookie.match(/JSESSIONID="?([^";]+)"?/)||[])[1] || '';
+      const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone) || 'UTC';
+      const dpr = window.devicePixelRatio || 1;
+      const track = JSON.stringify({
+        clientVersion: '1.13.0', mpVersion: '1.13.0', osName: 'web',
+        timezoneOffset: -(new Date().getTimezoneOffset()) / 60, timezone: tz,
+        deviceFormFactor: 'DESKTOP', mpName: 'voyager-web', displayDensity: dpr,
+        displayWidth: (screen.width || 1920) * dpr,
+        displayHeight: (screen.height || 1080) * dpr,
+      });
+      const uuid = (self.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now());
       try {
         const r = await fetch(url, { headers: {
           'csrf-token': csrf,
           'accept': 'application/json',
           'x-restli-protocol-version': '2.0.0',
           'x-li-lang': 'en_US',
-        }, credentials: 'include' });
+          'x-li-track': track,
+          'x-li-page-instance': 'urn:li:page:messaging_index;' + uuid,
+        }, credentials: 'include', referrerPolicy: 'strict-origin-when-cross-origin' });
         const text = await r.text();
         return { status: r.status, text };
       } catch (e) { return { status: 0, text: '', error: String(e) }; }
@@ -458,11 +523,21 @@ async def _gql_get(page: Page, url: str) -> dict:
     return out
 
 
+_warmed = False
+
+
 async def _ensure_on_linkedin(page: Page) -> None:
     """Make sure the active page is on a linkedin.com origin so fetch() carries
-    the session cookies. Cheap if we're already there."""
+    the session cookies. On a cold browser this also does a short human 'warm-up'
+    (land on the feed, read, skim) before any API call, so we don't cold-fire the
+    messaging API the instant Chrome launches — a classic bot tell."""
+    global _warmed
     if not page.url.startswith(LI):
         await page.goto(LI + "/feed/", wait_until="domcontentloaded")
+        if HUMANIZE and not _warmed:
+            await _dwell(1.5, 3.5)
+            await _human_scroll(page)
+            _warmed = True
 
 
 async def _refresh_query_ids(page: Page) -> None:
@@ -551,7 +626,16 @@ def _conversation_urn(me_urn: str, thread: str) -> str:
     return f"urn:li:msg_conversation:({me_urn},{thread})"
 
 
-async def _fetch_conversations(page: Page, me_urn: str) -> list[dict]:
+_conv_cache: dict[str, Any] = {"ts": 0.0, "urn": "", "data": []}
+
+
+async def _fetch_conversations(page: Page, me_urn: str, force: bool = False) -> list[dict]:
+    # Serve from a short cache so back-to-back list/profile-url calls don't
+    # hammer the messaging API (a volume signal LinkedIn watches).
+    now = time.time()
+    if (not force and HUMANIZE and _conv_cache["urn"] == me_urn
+            and _conv_cache["data"] and now - _conv_cache["ts"] < INBOX_CACHE_TTL_S):
+        return _conv_cache["data"]
     url = (f"{MSG_GQL}?queryId={QUERY_IDS['conversations']}"
            f"&variables=(mailboxUrn:{_enc(me_urn)})")
     data = await _gql_get(page, url)
@@ -563,7 +647,10 @@ async def _fetch_conversations(page: Page, me_urn: str) -> list[dict]:
         if isinstance(v, dict) and v.get("elements") is not None:
             cont = v
             break
-    return (cont or {}).get("elements", []) or []
+    elements = (cont or {}).get("elements", []) or []
+    if elements:
+        _conv_cache.update(ts=time.time(), urn=me_urn, data=elements)
+    return elements
 
 
 def _row_from_conversation(e: dict, me_urn: str) -> dict:
@@ -677,6 +764,7 @@ async def linkedin_get_conversation(thread: str, limit: int = 40) -> str:
         })
     msgs.sort(key=lambda x: x.get("at") or 0)
     msgs = msgs[-max(1, limit):]
+    await _dwell(0.5, 1.5)  # a beat of "reading" before the next action
     return _truncate(json.dumps({
         "conversation_urn": conv_urn,
         "count": len(msgs),
@@ -726,13 +814,22 @@ async def linkedin_get_profile(profile_url: str) -> str:
         await page.wait_for_selector("main h1", timeout=15000)
     except Exception:
         pass
-    # give lazy sections a moment, then scroll to trigger experience render
-    try:
-        await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight/2)")
-        await asyncio.sleep(1.2)
-        await page.evaluate("() => window.scrollTo(0, 0)")
-    except Exception:
-        pass
+    # Skim the page like a person (small human scrolls) to trigger lazy sections
+    # instead of an instant programmatic jump.
+    await _dwell(0.8, 1.8)
+    if HUMANIZE:
+        await _human_scroll(page, rounds=(3, 5))
+        try:
+            await page.mouse.wheel(0, -1200)
+        except Exception:
+            pass
+    else:
+        try:
+            await page.evaluate("() => window.scrollTo(0, document.body.scrollHeight/2)")
+            await asyncio.sleep(1.2)
+            await page.evaluate("() => window.scrollTo(0, 0)")
+        except Exception:
+            pass
     if "/uas/login" in page.url or "/authwall" in page.url or "/checkpoint/" in page.url:
         return json.dumps({"error": "not_logged_in_or_authwall", "url": page.url,
                            "hint": "call live_view_url, log in / pass the checkpoint, then retry"})
@@ -798,22 +895,36 @@ async def linkedin_send_message(thread: str, text: str, confirm: bool = False) -
             "text_preview": text[:500],
             "note": "Nothing was sent. Call again with confirm=True to actually send.",
         }, ensure_ascii=False)
-    # confirm=True: type into the thread's composer and send via the UI.
+    # confirm=True: open the thread and type into the composer via the UI, the
+    # way a person would (arrive, read a beat, type with human rhythm, then send).
     await page.goto(f"{LI}/messaging/thread/{tid}/", wait_until="domcontentloaded")
+    await _dwell(1.0, 2.5)
     try:
         box = await page.wait_for_selector(".msg-form__contenteditable", timeout=15000)
     except Exception:
         return json.dumps({"error": "composer_not_found", "thread_id": tid})
     await box.click()
-    await page.keyboard.type(text)
-    await asyncio.sleep(0.4)
+    await _dwell(0.4, 1.2)
+    if HUMANIZE:
+        # per-character typing with jitter + pauses after punctuation/spaces
+        for ch in text:
+            await page.keyboard.type(ch)
+            await asyncio.sleep(random.uniform(0.03, 0.16))
+            if ch in ".!?,،\n" and random.random() < 0.35:
+                await asyncio.sleep(random.uniform(0.25, 0.9))
+            elif ch == " " and random.random() < 0.08:
+                await asyncio.sleep(random.uniform(0.2, 0.6))
+        await _dwell(0.6, 1.6)  # re-read before sending
+    else:
+        await page.keyboard.type(text)
+        await asyncio.sleep(0.4)
     try:
         btn = await page.wait_for_selector(".msg-form__send-button:not([disabled])", timeout=8000)
         await btn.click()
     except Exception:
-        # fallback: Ctrl+Enter / Enter to send
+        # fallback: Enter to send
         await page.keyboard.press("Enter")
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(random.uniform(0.5, 1.0))
     return json.dumps({"sent": True, "thread_id": tid, "text": text[:500]}, ensure_ascii=False)
 
 
@@ -845,6 +956,10 @@ async def session_status() -> str:
         "last_soft_sync_epoch": int(BM.last_soft_sync),
         "last_hard_sync_epoch": int(BM.last_hard_sync),
         "logged_in_account": ME_CACHE.get("name"),
+        "humanize": HUMANIZE,
+        "min_action_gap_s": MIN_ACTION_GAP_S,
+        "inbox_cache_ttl_s": INBOX_CACHE_TTL_S,
+        "proxy": bool(PROXY_SERVER),
     }, ensure_ascii=False)
 
 
