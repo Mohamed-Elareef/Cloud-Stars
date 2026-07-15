@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import os
 import random
@@ -81,6 +82,15 @@ DEFAULT_NAV_TIMEOUT = int(os.environ.get("NAV_TIMEOUT_MS", "45000"))
 HEADLESS = os.environ.get("HEADLESS", "0") == "1"
 # Close the browser after this many seconds of no tool activity (0 disables).
 IDLE_SHUTDOWN_S = int(os.environ.get("IDLE_SHUTDOWN_S", "900"))
+
+# Self-contained session. DEFAULT ON: the container keeps its OWN LinkedIn login
+# (cookies + storage) in its persistent /profile — you log in ONCE via the live
+# view and it stays. It does NOT depend on the Ubuntu desktop Chrome, so you can
+# shut that GUI down to save resources. Set SEED_FROM_HOST=1 only if you instead
+# want the desktop profile mirrored in at first boot.
+SEED_FROM_HOST = os.environ.get("SEED_FROM_HOST", "0") == "1"
+# Where per-call activity + detected checkpoints are logged (JSONL, persistent).
+ACTIVITY_LOG = Path(os.environ.get("ACTIVITY_LOG", str(Path(LIVE_PROFILE) / "activity.jsonl")))
 
 # --- anti-detection knobs -------------------------------------------------- #
 USER_AGENT = os.environ.get("USER_AGENT", "")
@@ -309,15 +319,17 @@ class BrowserManager:
         async with self._lock:
             first_boot = self._ctx is None
             if first_boot:
-                # Seed the live profile from the host desktop profile ONLY the very
-                # first time (when the live profile doesn't exist yet). After that the
-                # live profile — including a login/checkpoint you cleared by hand in
-                # the live view — is authoritative and survives container restarts.
+                # Self-contained by default: the container's own /profile holds the
+                # login. Only seed from the desktop profile if SEED_FROM_HOST=1 AND
+                # this is the very first boot (empty profile). Otherwise start from
+                # whatever the persistent profile already has (your live-view login),
+                # which survives restarts and never gets clobbered by the desktop.
                 fresh = not (Path(LIVE_PROFILE) / "Default").exists()
-                if fresh:
+                seeded = fresh and SEED_FROM_HOST and Path(HOST_PROFILE).exists()
+                if seeded:
                     await self._hard_copy_profile()
                 await self._start_context()
-                if fresh:
+                if seeded:
                     await self._inject_cookies()
                 self.last_hard_sync = time.time()
                 if not self._bg_started:
@@ -443,10 +455,12 @@ mcp = FastMCP(
         "awaiting a reply, linkedin_get_conversation to read a thread, "
         "linkedin_get_profile_url + linkedin_get_profile to inspect a person. "
         "Sending is guarded: linkedin_send_message does nothing unless confirm=True. "
-        "If anything returns not_logged_in, call live_view_url, open that URL and log "
-        "in / clear the checkpoint BY HAND in the live view, then simply resume calling "
-        "the tools — the login persists. Do NOT call sync_session afterwards; that pulls "
-        "the desktop profile back over your fresh login and can re-trigger the checkpoint. "
+        "The session is SELF-CONTAINED: this browser keeps its own LinkedIn login in "
+        "its persistent profile — it does NOT depend on any desktop Chrome. If anything "
+        "returns not_logged_in, call live_view_url, open that URL and log in / clear the "
+        "checkpoint BY HAND once in the live view, then simply resume calling the tools — "
+        "the login persists across restarts. Do NOT call sync_session afterwards. "
+        "linkedin_activity_log shows recent calls + which one triggered a verification. "
         "Be gentle with request volume — LinkedIn logs sessions out when hammered."
     ),
 )
@@ -456,6 +470,74 @@ def _truncate(text: str, limit: int = 20000) -> str:
     if len(text) > limit:
         return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
     return text
+
+
+# --------------------------------------------------------------------------- #
+# Activity log: every tool call, its result, and any verification/checkpoint we
+# hit — so we can see exactly which request preceded a "please verify" and learn.
+# --------------------------------------------------------------------------- #
+_CUR_TOOL = "?"
+_LOG_MARKERS = ("not_logged_in", "authwall", "checkpoint", "unauthorized",
+                "csrf", "challenge", "blocked")
+
+
+def _log(event: str, **fields: Any) -> None:
+    try:
+        rec = {"ts": round(time.time(), 2), "tool": _CUR_TOOL, "event": event, **fields}
+        ACTIVITY_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with ACTIVITY_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        # light rotation so it can't grow without bound
+        if random.random() < 0.02:
+            lines = ACTIVITY_LOG.read_text(encoding="utf-8").splitlines()
+            if len(lines) > 4000:
+                ACTIVITY_LOG.write_text("\n".join(lines[-2000:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _detect_block(url: str, body: str = "") -> Optional[str]:
+    """Return a label if a URL/body looks like a login/checkpoint/challenge wall."""
+    u = url or ""
+    if "/checkpoint/" in u or "/challenge" in u:
+        return "checkpoint"
+    if "/authwall" in u:
+        return "authwall"
+    if "/uas/login" in u or u.rstrip("/").endswith("/login"):
+        return "login"
+    if "CSRF check failed" in (body or ""):
+        return "csrf"
+    return None
+
+
+def logtool(name: str):
+    """Wrap a tool so every call, its duration/result, and any detected checkpoint
+    is written to the activity log (see linkedin_activity_log)."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            global _CUR_TOOL
+            _CUR_TOOL = name
+            t0 = time.time()
+            _log("call", args={k: str(v)[:80] for k, v in kwargs.items()})
+            try:
+                res = await fn(*args, **kwargs)
+            except Exception as e:
+                _log("error", ms=int((time.time() - t0) * 1000), error=str(e)[:200])
+                raise
+            marker = None
+            if isinstance(res, str):
+                low = res.lower()
+                for m in _LOG_MARKERS:
+                    if m in low:
+                        marker = m
+                        break
+            _log("result", ms=int((time.time() - t0) * 1000), block=marker)
+            if marker:
+                _log("checkpoint", after=name, marker=marker)
+            return res
+        return wrapper
+    return deco
 
 
 def _enc(s: str) -> str:
@@ -704,6 +786,7 @@ def _row_from_conversation(e: dict, me_urn: str) -> dict:
 # LinkedIn tools
 # --------------------------------------------------------------------------- #
 @mcp.tool
+@logtool("whoami")
 async def linkedin_whoami() -> str:
     """Check the mirrored LinkedIn login. Returns whether we're logged in, and the
     account name/profile urn. If not logged in, call live_view_url and log in by
@@ -714,6 +797,7 @@ async def linkedin_whoami() -> str:
 
 
 @mcp.tool
+@logtool("list_unreplied")
 async def linkedin_list_unreplied(limit: int = 20, only_unread: bool = False,
                                   include_replied: bool = False) -> str:
     """List your most recent conversations that need attention.
@@ -753,6 +837,7 @@ async def linkedin_list_unreplied(limit: int = 20, only_unread: bool = False,
 
 
 @mcp.tool
+@logtool("get_conversation")
 async def linkedin_get_conversation(thread: str, limit: int = 40) -> str:
     """Return the message history of one conversation, oldest→newest.
 
@@ -798,6 +883,7 @@ async def linkedin_get_conversation(thread: str, limit: int = 40) -> str:
 
 
 @mcp.tool
+@logtool("get_profile_url")
 async def linkedin_get_profile_url(thread: str) -> str:
     """Return the other participant's profile URL for a conversation thread.
     `thread` = thread_id / thread URL / conversation urn (as in
@@ -822,6 +908,7 @@ async def linkedin_get_profile_url(thread: str) -> str:
 
 
 @mcp.tool
+@logtool("get_profile")
 async def linkedin_get_profile(profile_url: str) -> str:
     """Fetch a LinkedIn profile's visible content (name, headline, location, about,
     and recent experience). `profile_url` is a full https://www.linkedin.com/in/…
@@ -900,6 +987,7 @@ async def linkedin_get_profile(profile_url: str) -> str:
 
 
 @mcp.tool
+@logtool("send_message")
 async def linkedin_send_message(thread: str, text: str, confirm: bool = False) -> str:
     """Send a message into a conversation thread. GUARDED.
 
@@ -1005,7 +1093,48 @@ async def session_status() -> str:
         "min_action_gap_s": MIN_ACTION_GAP_S,
         "inbox_cache_ttl_s": INBOX_CACHE_TTL_S,
         "proxy": bool(PROXY_SERVER),
+        "self_contained": not SEED_FROM_HOST,
+        "seed_from_host": SEED_FROM_HOST,
     }, ensure_ascii=False)
+
+
+@mcp.tool
+async def linkedin_activity_log(limit: int = 40) -> str:
+    """Return the most recent activity-log entries — every tool call, its result/
+    duration, and any detected checkpoint/verification (event='checkpoint', with
+    'after' = the tool that triggered it). Use this to see which request preceded
+    a 'please verify' so we can make that step more human."""
+    try:
+        lines = ACTIVITY_LOG.read_text(encoding="utf-8").splitlines()
+        return "\n".join(lines[-max(1, limit):]) or "(log empty)"
+    except FileNotFoundError:
+        return "(no activity yet)"
+    except Exception as e:
+        return json.dumps({"error": str(e)[:200], "log_path": str(ACTIVITY_LOG)})
+
+
+@mcp.tool
+async def linkedin_debug(script: str, url: str = "") -> str:
+    """DEV/inspection: optionally navigate to `url`, then run a JS expression in the
+    live page and return its JSON result. Used to tune the human DOM-driven flows
+    against the real logged-in page (e.g. read the messaging list structure)."""
+    page = await BM.page()
+    if url:
+        target = url if url.startswith("http") else (LI + "/" + url.lstrip("/"))
+        await page.goto(target, wait_until="domcontentloaded")
+        await _dwell(0.8, 1.8)
+    blk = _detect_block(page.url)
+    if blk:
+        _log("checkpoint", after="debug", marker=blk, url=page.url)
+    try:
+        result = await page.evaluate(script)
+    except PWError as e:
+        return json.dumps({"error": str(e)[:300], "url": page.url})
+    try:
+        return _truncate(json.dumps({"url": page.url, "block": blk, "result": result},
+                                    ensure_ascii=False, default=str), 15000)
+    except TypeError:
+        return _truncate(str(result), 15000)
 
 
 @mcp.tool
